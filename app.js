@@ -4,6 +4,7 @@ const TOOLS = [
     title: 'PDF to Word',
     badge: 'PDF → DOCX',
     fromExt: ['pdf'],
+    accept: '.pdf,application/pdf',
     toExt: 'docx',
     category: 'pdf',
     bgLight: 'bg-rose-50',
@@ -16,6 +17,7 @@ const TOOLS = [
     title: 'Word to PDF',
     badge: 'DOCX → PDF',
     fromExt: ['docx', 'doc', 'txt', 'md'],
+    accept: '.doc,.docx,.txt,.md,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain',
     toExt: 'pdf',
     category: 'office',
     bgLight: 'bg-blue-50',
@@ -28,6 +30,7 @@ const TOOLS = [
     title: 'PPTX to PDF',
     badge: 'PPTX → PDF',
     fromExt: ['pptx', 'ppt'],
+    accept: '.ppt,.pptx,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation',
     toExt: 'pdf',
     category: 'office',
     bgLight: 'bg-amber-50',
@@ -40,6 +43,7 @@ const TOOLS = [
     title: 'PDF to PPTX',
     badge: 'PDF → PPTX',
     fromExt: ['pdf'],
+    accept: '.pdf,application/pdf',
     toExt: 'pptx',
     category: 'pdf',
     bgLight: 'bg-orange-50',
@@ -51,7 +55,8 @@ const TOOLS = [
     id: 'merge-pdf',
     title: 'Merge PDF',
     badge: 'Combine PDFs',
-    fromExt: ['pdf', 'png', 'jpg', 'jpeg'],
+    fromExt: ['pdf'],
+    accept: '.pdf,application/pdf',
     toExt: 'pdf',
     category: 'pdf',
     bgLight: 'bg-red-50',
@@ -64,6 +69,7 @@ const TOOLS = [
     title: 'Image Studio',
     badge: 'JPG/PNG/WebP',
     fromExt: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'],
+    accept: 'image/png,image/jpeg,image/webp,image/gif,image/bmp,.png,.jpg,.jpeg,.webp',
     toExt: 'webp',
     category: 'image',
     bgLight: 'bg-emerald-50',
@@ -76,6 +82,7 @@ const TOOLS = [
     title: 'Images to PDF',
     badge: 'Photos → PDF',
     fromExt: ['png', 'jpg', 'jpeg', 'webp'],
+    accept: 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp',
     toExt: 'pdf',
     category: 'image',
     bgLight: 'bg-teal-50',
@@ -87,7 +94,8 @@ const TOOLS = [
     id: 'csv-to-json',
     title: 'CSV to JSON',
     badge: 'Data Parser',
-    fromExt: ['csv', 'tsv', 'txt', 'json'],
+    fromExt: ['csv', 'tsv', 'txt'],
+    accept: '.csv,.tsv,.txt,text/csv,text/plain',
     toExt: 'json',
     category: 'data',
     bgLight: 'bg-violet-50',
@@ -118,6 +126,7 @@ function formatBytes(bytes) {
 
 function showToast(type, msg) {
   const box = document.getElementById('toast-box');
+  const inner = document.getElementById('toast-inner');
   const styles =
     type === 'error'
       ? 'bg-red-950/95 text-red-100 border-red-800'
@@ -125,10 +134,10 @@ function showToast(type, msg) {
       ? 'bg-amber-950/95 text-amber-100 border-amber-800'
       : 'bg-slate-900/95 text-white border-slate-700';
 
-  box.innerHTML = `
-    <div class="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl shadow-xl border backdrop-blur-md ${styles}">
-      <p class="text-xs leading-snug font-medium">${msg}</p>
-      <button onclick="document.getElementById('toast-box').classList.add('hidden')" class="text-slate-400 hover:text-white text-sm font-bold px-1">✕</button>
+  inner.innerHTML = `
+    <div class="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl shadow-xl border backdrop-blur-md ${styles}">
+      <p class="text-xs leading-snug font-medium break-words">${msg}</p>
+      <button onclick="document.getElementById('toast-box').classList.add('hidden')" class="text-slate-400 hover:text-white text-sm font-bold shrink-0 px-1">✕</button>
     </div>`;
   box.classList.remove('hidden');
   clearTimeout(window._toastTimer);
@@ -193,15 +202,7 @@ function renderCategoryTabs() {
 }
 
 function renderToolGrid() {
-  const query = document.getElementById('search-input').value.toLowerCase();
-  const filtered = TOOLS.filter((t) => {
-    const catOk = state.activeCategory === 'all' || t.category === state.activeCategory;
-    const qOk =
-      t.title.toLowerCase().includes(query) ||
-      t.badge.toLowerCase().includes(query) ||
-      t.fromExt.some((e) => e.includes(query));
-    return catOk && qOk;
-  });
+  const filtered = TOOLS.filter((t) => state.activeCategory === 'all' || t.category === state.activeCategory);
 
   document.getElementById('tool-count').textContent = `${filtered.length} tool${filtered.length === 1 ? '' : 's'}`;
 
@@ -229,10 +230,27 @@ function renderToolGrid() {
   lucide.createIcons();
 }
 
+function triggerFilteredPicker() {
+  const input = document.getElementById('hidden-file-input');
+  if (state.selectedTool && state.selectedTool.accept) {
+    input.setAttribute('accept', state.selectedTool.accept);
+  } else {
+    input.removeAttribute('accept');
+  }
+  input.click();
+}
+
 function openTool(toolId) {
   state.selectedTool = TOOLS.find((t) => t.id === toolId);
   state.stagedFiles = [];
   state.result = null;
+
+  // Pre-bind file picker filter immediately
+  const input = document.getElementById('hidden-file-input');
+  if (state.selectedTool?.accept) {
+    input.setAttribute('accept', state.selectedTool.accept);
+  }
+
   document.getElementById('home-view').classList.add('hidden');
   document.getElementById('workspace-view').classList.remove('hidden');
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -243,12 +261,13 @@ function resetToHome() {
   state.selectedTool = null;
   state.stagedFiles = [];
   state.result = null;
+  document.getElementById('hidden-file-input').removeAttribute('accept');
   document.getElementById('workspace-view').classList.add('hidden');
   document.getElementById('home-view').classList.remove('hidden');
   renderToolGrid();
 }
 
-async function handleIncomingFiles(files) {
+async function handleIncomingFiles(files, skipFilterCheck = false) {
   state.result = null;
   if (!state.selectedTool && files.length > 0) {
     const ext = files[0].name.split('.').pop()?.toLowerCase() || '';
@@ -258,6 +277,16 @@ async function handleIncomingFiles(files) {
   }
 
   for (const file of files) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    // Guard against unsupported files if dragged/dropped or bypassed in OS picker
+    if (!skipFilterCheck && state.selectedTool && !state.selectedTool.fromExt.includes(ext)) {
+      showToast(
+        'error',
+        `"${file.name}" isn't supported here. Only ${state.selectedTool.fromExt.join(', ').toUpperCase()} allowed.`
+      );
+      continue;
+    }
+
     const info = await inspectMagicBytes(file);
     state.stagedFiles.push({
       id: Math.random().toString(36).slice(2, 9),
@@ -295,26 +324,35 @@ function unlockPdf(id) {
 }
 
 async function simulateBlindspot(type) {
-  if (!state.selectedTool) openTool('pdf-to-docx');
   if (type === 'encrypted') {
-    await handleIncomingFiles([
-      new File(['%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n%%EOF'], 'Confidential_Locked.pdf', {
-        type: 'application/pdf'
-      })
-    ]);
+    openTool('pdf-to-docx');
+    await handleIncomingFiles(
+      [
+        new File(['%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n%%EOF'], 'Confidential_Locked.pdf', {
+          type: 'application/pdf'
+        })
+      ],
+      true
+    );
     showToast('warn', 'Locked PDF detected — enter password below.');
   } else if (type === 'spoofed') {
+    openTool('image-converter');
     const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
-    await handleIncomingFiles([new File([webp], 'Misnamed_Photo.jpg', { type: 'image/jpeg' })]);
+    await handleIncomingFiles([new File([webp], 'Misnamed_Photo.jpg', { type: 'image/jpeg' })], true);
     showToast('warn', 'Fake .jpg caught! Real format is WEBP.');
   } else if (type === 'scanned') {
-    await handleIncomingFiles([
-      new File(['%PDF-1.5\n/Image\n', new Uint8Array(22000).fill(32), '\n%%EOF'], 'Scanned_Receipt.pdf', {
-        type: 'application/pdf'
-      })
-    ]);
+    openTool('pdf-to-docx');
+    await handleIncomingFiles(
+      [
+        new File(['%PDF-1.5\n/Image\n', new Uint8Array(22000).fill(32), '\n%%EOF'], 'Scanned_Receipt.pdf', {
+          type: 'application/pdf'
+        })
+      ],
+      true
+    );
     showToast('warn', 'Scanned image PDF detected (no text layer).');
   } else if (type === 'oversized') {
+    openTool('pptx-to-pdf');
     state.stagedFiles.push({
       id: 'big-' + Date.now(),
       file: new File(['demo'], '4K_Presentation.pptx'),
@@ -466,28 +504,27 @@ function renderWorkspace() {
       </div>
       <div class="min-w-0">
         <h2 class="text-lg font-extrabold text-slate-900 truncate">${t.title}</h2>
-        <p class="text-xs text-slate-500">${t.badge} • Works 100% Offline</p>
+        <p class="text-xs text-slate-500">Accepts ${t.fromExt.join(', ').toUpperCase()} only • Offline</p>
       </div>
     </div>
 
     ${
       state.stagedFiles.length === 0
         ? `
-      <!-- Mobile-First Tap-to-Select Dropzone -->
-      <div onclick="document.getElementById('hidden-file-input').click()"
+      <!-- Filtered Tap-to-Select Dropzone -->
+      <div onclick="triggerFilteredPicker()"
         class="bg-white border-2 border-dashed border-slate-300 active:border-rose-500 active:bg-rose-50/40 rounded-3xl p-8 text-center cursor-pointer transition-all">
         <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-rose-500 to-orange-500 text-white mx-auto flex items-center justify-center mb-4 shadow-lg shadow-rose-500/20">
           <i data-lucide="plus" class="w-8 h-8"></i>
         </div>
-        <h3 class="text-base font-extrabold text-slate-900 mb-1">Tap to Select Files</h3>
-        <p class="text-xs text-slate-500 mb-5">Supports ${t.fromExt.join(', ').toUpperCase()}</p>
+        <h3 class="text-base font-extrabold text-slate-900 mb-1">Select ${t.fromExt.join(' / ').toUpperCase()} File</h3>
+        <p class="text-xs text-slate-500 mb-5">Only compatible ${t.fromExt.join(', ').toUpperCase()} files will be shown</p>
         <span class="inline-flex items-center justify-center w-full py-3.5 rounded-2xl bg-slate-900 text-white font-bold text-sm">
-          Browse Device Storage
+          Choose ${t.fromExt[0].toUpperCase()} File
         </span>
       </div>
     `
         : `
-      <!-- Image Controls (When in Image Studio) -->
       ${
         t.id === 'image-converter'
           ? `
@@ -585,13 +622,13 @@ function renderWorkspace() {
       ${
         !state.result
           ? `
-        <button onclick="document.getElementById('hidden-file-input').click()"
+        <button onclick="triggerFilteredPicker()"
           class="w-full py-3 rounded-2xl border border-dashed border-slate-300 bg-white text-slate-700 font-bold text-xs active:bg-slate-50 transition">
-          + Add More Files
+          + Add More ${t.fromExt[0].toUpperCase()} Files
         </button>
 
-        <!-- STICKY THUMB-ZONE ACTION BAR -->
-        <div class="fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-xl border-t border-slate-200/80 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+        <!-- TRUE SCREEN-PINNED THUMB-ZONE ACTION BAR -->
+        <div class="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xl border-t border-slate-200/80 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-[0_-4px_20px_rgba(0,0,0,0.04)]">
           <div class="max-w-lg mx-auto">
             <button onclick="runConversion()"
               class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-orange-500 text-white font-extrabold text-sm shadow-lg shadow-rose-500/25 active:scale-[0.98] transition">
@@ -602,7 +639,7 @@ function renderWorkspace() {
       `
           : `
         <!-- COMPLETED DOWNLOAD CARD -->
-        <div class="bg-emerald-50 border border-emerald-200 rounded-3xl p-5 text-center animate-popIn">
+        <div class="bg-emerald-50 border border-emerald-200 rounded-3xl p-5 text-center">
           <div class="w-12 h-12 rounded-2xl bg-emerald-500 text-white mx-auto flex items-center justify-center mb-3 shadow-md">
             <i data-lucide="check" class="w-6 h-6"></i>
           </div>

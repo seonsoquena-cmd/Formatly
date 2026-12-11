@@ -4,8 +4,8 @@
   "description": "Offline-first universal file converter PWA",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#f43f5e",
+  "background_color": "#f6f7f9",
+  "theme_color": "#ffffff",
   "icons": [
     {
       "src": "./icon.svg",

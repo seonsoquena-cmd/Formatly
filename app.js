@@ -1,3 +1,8 @@
+if (window.pdfjsLib) {
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+}
+
 const TOOLS = [
   {
     id: 'pdf-to-docx',
@@ -16,8 +21,8 @@ const TOOLS = [
     id: 'docx-to-pdf',
     title: 'Word to PDF',
     badge: 'DOCX → PDF',
-    fromExt: ['docx', 'doc', 'txt', 'md'],
-    accept: '.doc,.docx,.txt,.md,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain',
+    fromExt: ['docx', 'txt', 'md'],
+    accept: '.docx,.txt,.md,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain',
     toExt: 'pdf',
     category: 'office',
     bgLight: 'bg-blue-50',
@@ -29,8 +34,8 @@ const TOOLS = [
     id: 'pptx-to-pdf',
     title: 'PPTX to PDF',
     badge: 'PPTX → PDF',
-    fromExt: ['pptx', 'ppt'],
-    accept: '.ppt,.pptx,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    fromExt: ['pptx'],
+    accept: '.pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation',
     toExt: 'pdf',
     category: 'office',
     bgLight: 'bg-amber-50',
@@ -144,6 +149,265 @@ function showToast(type, msg) {
   window._toastTimer = setTimeout(() => box.classList.add('hidden'), 4500);
 }
 
+// --- REAL DOCUMENT PARSERS & BUILDERS ---
+
+function sanitizePdfText(str) {
+  return str
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2022/g, '*')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[^\x09\x0A\x0D\x20-\xFF]/g, '');
+}
+
+function wrapLines(text, font, fontSize, maxWidth) {
+  const clean = sanitizePdfText(text);
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (!words.length) return [''];
+  const lines = [];
+  let current = words[0];
+
+  for (let i = 1; i < words.length; i++) {
+    const test = current + ' ' + words[i];
+    if (font.widthOfTextAtSize(test, fontSize) <= maxWidth) {
+      current = test;
+    } else {
+      lines.push(current);
+      current = words[i];
+    }
+  }
+  lines.push(current);
+  return lines;
+}
+
+async function extractDocxParagraphs(file) {
+  const zip = await window.JSZip.loadAsync(await file.arrayBuffer());
+  const docXml = await zip.file('word/document.xml')?.async('string');
+  if (!docXml) throw new Error('Invalid DOCX structure');
+
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(docXml, 'application/xml');
+  const pNodes = Array.from(xmlDoc.getElementsByTagName('w:p'));
+  const paragraphs = [];
+
+  for (const p of pNodes) {
+    const styleNode = p.getElementsByTagName('w:pStyle')[0];
+    const styleVal = styleNode ? styleNode.getAttribute('w:val') || '' : '';
+    const isHeading = /Heading|Title/i.test(styleVal);
+
+    const textNodes = Array.from(p.getElementsByTagName('w:t'));
+    const text = textNodes.map((t) => t.textContent).join('').trim();
+    if (text) {
+      paragraphs.push({ text, isHeading });
+    }
+  }
+  return paragraphs.length ? paragraphs : [{ text: '(Empty Document)', isHeading: false }];
+}
+
+async function extractPptxSlides(file) {
+  const zip = await window.JSZip.loadAsync(await file.arrayBuffer());
+  const slidePaths = Object.keys(zip.files)
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+    .sort((a, b) => {
+      const numA = parseInt(a.match(/slide(\d+)\.xml/)[1], 10);
+      const numB = parseInt(b.match(/slide(\d+)\.xml/)[1], 10);
+      return numA - numB;
+    });
+
+  if (!slidePaths.length) throw new Error('No slides found in PPTX');
+
+  const parser = new DOMParser();
+  const slides = [];
+
+  for (let idx = 0; idx < slidePaths.length; idx++) {
+    const xmlStr = await zip.file(slidePaths[idx]).async('string');
+    const xmlDoc = parser.parseFromString(xmlStr, 'application/xml');
+    const pNodes = Array.from(xmlDoc.getElementsByTagName('a:p'));
+    const lines = [];
+
+    for (const p of pNodes) {
+      const tNodes = Array.from(p.getElementsByTagName('a:t'));
+      const lineText = tNodes.map((t) => t.textContent).join('').trim();
+      if (lineText) lines.push(lineText);
+    }
+
+    slides.push({
+      number: idx + 1,
+      title: lines[0] || `Slide ${idx + 1}`,
+      bullets: lines.slice(1)
+    });
+  }
+  return slides;
+}
+
+async function extractPdfPagesText(file, password = '') {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const loadingTask = window.pdfjsLib.getDocument({ data, password: password || undefined });
+  const pdf = await loadingTask.promise;
+  const pages = [];
+
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    let lastY = null;
+    let lines = [];
+    let currentLine = '';
+
+    for (const item of content.items) {
+      if (!item.str) continue;
+      const y = item.transform ? Math.round(item.transform[5]) : 0;
+      if (lastY !== null && Math.abs(y - lastY) > 6) {
+        if (currentLine.trim()) lines.push(currentLine.trim());
+        currentLine = item.str;
+      } else {
+        currentLine += (currentLine && !currentLine.endsWith(' ') ? ' ' : '') + item.str;
+      }
+      lastY = y;
+    }
+    if (currentLine.trim()) lines.push(currentLine.trim());
+    pages.push({ pageNumber: i, lines: lines.length ? lines : ['[Scanned Page / No Selectable Text]'] });
+  }
+  return pages;
+}
+
+function escapeXml(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+async function buildRealDocxBlob(pages) {
+  const zip = new window.JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+    </Types>`
+  );
+  zip.folder('_rels').file(
+    '.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`
+  );
+
+  const bodyXml = pages
+    .map((pg, idx) => {
+      const pageBreak = idx > 0 ? `<w:p><w:r><w:br w:type="page"/></w:r></w:p>` : '';
+      const paras = pg.lines
+        .map((line) => `<w:p><w:r><w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r></w:p>`)
+        .join('');
+      return pageBreak + paras;
+    })
+    .join('');
+
+  zip.folder('word').file(
+    'document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${bodyXml}</w:body>
+    </w:document>`
+  );
+
+  return await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  });
+}
+
+async function buildRealPptxBlob(pages) {
+  const zip = new window.JSZip();
+  const slideOverrides = pages
+    .map(
+      (_, i) =>
+        `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
+    )
+    .join('');
+
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+      ${slideOverrides}
+    </Types>`
+  );
+
+  zip.folder('_rels').file(
+    '.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+    </Relationships>`
+  );
+
+  const sldIdList = pages
+    .map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 1}"/>`)
+    .join('');
+  const presRels = pages
+    .map(
+      (_, i) =>
+        `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
+    )
+    .join('');
+
+  const pptFolder = zip.folder('ppt');
+  pptFolder.file(
+    'presentation.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+      <p:sldIdLst>${sldIdList}</p:sldIdLst>
+      <p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>
+    </p:presentation>`
+  );
+  pptFolder.folder('_rels').file(
+    'presentation.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels}</Relationships>`
+  );
+
+  const slidesFolder = pptFolder.folder('slides');
+  pages.forEach((pg, i) => {
+    const paragraphs = pg.lines
+      .map(
+        (l) => `<a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>${escapeXml(l)}</a:t></a:r></a:p>`
+      )
+      .join('');
+    slidesFolder.file(
+      `slide${i + 1}.xml`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+        <p:cSld><p:spTree>
+          <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+          <p:grpSpPr/>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="8229600" cy="5943600"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+            <p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>${paragraphs}</p:txBody>
+          </p:sp>
+        </p:spTree></p:cSld>
+      </p:sld>`
+    );
+  });
+
+  return await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  });
+}
+
+// --- MAGIC-BYTE FILE INSPECTOR ---
+
 async function inspectMagicBytes(file) {
   const slice = file.slice(0, 2048);
   const bytes = new Uint8Array(await slice.arrayBuffer());
@@ -179,6 +443,8 @@ async function inspectMagicBytes(file) {
   return { detectedType, headerHex: hex, isSpoofed, isEncryptedPdf, isScannedPdfLikely };
 }
 
+// --- UI RENDERERS ---
+
 function renderCategoryTabs() {
   const cats = [
     { id: 'all', label: 'All' },
@@ -203,7 +469,6 @@ function renderCategoryTabs() {
 
 function renderToolGrid() {
   const filtered = TOOLS.filter((t) => state.activeCategory === 'all' || t.category === state.activeCategory);
-
   document.getElementById('tool-count').textContent = `${filtered.length} tool${filtered.length === 1 ? '' : 's'}`;
 
   document.getElementById('tool-grid').innerHTML = filtered
@@ -245,7 +510,6 @@ function openTool(toolId) {
   state.stagedFiles = [];
   state.result = null;
 
-  // Pre-bind file picker filter immediately
   const input = document.getElementById('hidden-file-input');
   if (state.selectedTool?.accept) {
     input.setAttribute('accept', state.selectedTool.accept);
@@ -278,7 +542,6 @@ async function handleIncomingFiles(files, skipFilterCheck = false) {
 
   for (const file of files) {
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    // Guard against unsupported files if dragged/dropped or bypassed in OS picker
     if (!skipFilterCheck && state.selectedTool && !state.selectedTool.fromExt.includes(ext)) {
       showToast(
         'error',
@@ -296,6 +559,7 @@ async function handleIncomingFiles(files, skipFilterCheck = false) {
       ...info,
       isOversized: file.size > 120 * 1024 * 1024,
       previewUrl: ['png', 'jpg', 'webp'].includes(info.detectedType) ? URL.createObjectURL(file) : null,
+      password: '',
       unlocked: false
     });
   }
@@ -317,7 +581,7 @@ function unlockPdf(id) {
   const input = document.getElementById(`pwd-${id}`);
   if (!input || !input.value.trim()) return;
   state.stagedFiles = state.stagedFiles.map((f) =>
-    f.id === id ? { ...f, unlocked: true, isEncryptedPdf: false } : f
+    f.id === id ? { ...f, password: input.value.trim(), unlocked: true, isEncryptedPdf: false } : f
   );
   showToast('info', 'PDF unlocked locally.');
   renderWorkspace();
@@ -370,6 +634,8 @@ async function simulateBlindspot(type) {
   }
 }
 
+// --- MAIN CONVERSION DISPATCHER ---
+
 async function runConversion() {
   const tool = state.selectedTool;
   if (!tool || !state.stagedFiles.length) return;
@@ -392,6 +658,7 @@ async function runConversion() {
   let outBlob, outName;
 
   try {
+    // 1. IMAGE STUDIO
     if (tool.id === 'image-converter' && state.stagedFiles[0].previewUrl) {
       const img = new Image();
       img.src = state.stagedFiles[0].previewUrl;
@@ -408,43 +675,168 @@ async function runConversion() {
       outBlob = await new Promise((r) => canvas.toBlob(r, state.targetImageFormat, state.imageQuality));
       const extMap = { 'image/webp': 'webp', 'image/png': 'png', 'image/jpeg': 'jpg' };
       outName = `${baseName}_formatly.${extMap[state.targetImageFormat]}`;
-    } else if (tool.toExt === 'pdf' && window.PDFLib) {
+    }
+
+    // 2. WORD (DOCX / TXT / MD) TO PDF — REAL MULTI-PAGE CONTENT
+    else if (tool.id === 'docx-to-pdf' && window.PDFLib) {
       const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
       const pdfDoc = await PDFDocument.create();
-      const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+      const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+      const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+      const pageWidth = 595.28; // A4
+      const pageHeight = 841.89;
+      const margin = 54;
+      const maxWidth = pageWidth - margin * 2;
+
       for (const item of state.stagedFiles) {
-        if (item.detectedType === 'pdf' && item.size > 200) {
-          try {
-            const src = await PDFDocument.load(await item.file.arrayBuffer(), { ignoreEncryption: true });
-            const pages = await pdfDoc.copyPages(src, src.getPageIndices());
-            pages.forEach((p) => pdfDoc.addPage(p));
-            continue;
-          } catch {}
+        let paragraphs = [];
+        if (item.name.toLowerCase().endsWith('.docx')) {
+          paragraphs = await extractDocxParagraphs(item.file);
+        } else {
+          const raw = await item.file.text();
+          paragraphs = raw.split(/\r?\n/).map((line) => ({
+            text: line.trim(),
+            isHeading: line.startsWith('#')
+          }));
         }
-        if (['png', 'jpg'].includes(item.detectedType) && item.size > 200) {
-          try {
-            const imgBytes = await item.file.arrayBuffer();
-            const embedded =
-              item.detectedType === 'png'
-                ? await pdfDoc.embedPng(imgBytes)
-                : await pdfDoc.embedJpg(imgBytes);
-            const page = pdfDoc.addPage([embedded.width, embedded.height]);
-            page.drawImage(embedded, { x: 0, y: 0, width: embedded.width, height: embedded.height });
+
+        let page = pdfDoc.addPage([pageWidth, pageHeight]);
+        let y = pageHeight - margin;
+
+        for (const para of paragraphs) {
+          if (!para.text) {
+            y -= 10;
             continue;
-          } catch {}
+          }
+          const font = para.isHeading ? boldFont : regularFont;
+          const fontSize = para.isHeading ? 13 : 10.5;
+          const lineHeight = para.isHeading ? 18 : 15;
+          const wrapped = wrapLines(para.text.replace(/^#+\s*/, ''), font, fontSize, maxWidth);
+
+          for (const line of wrapped) {
+            if (y < margin + lineHeight) {
+              page = pdfDoc.addPage([pageWidth, pageHeight]);
+              y = pageHeight - margin;
+            }
+            page.drawText(line, {
+              x: margin,
+              y,
+              size: fontSize,
+              font,
+              color: rgb(0.1, 0.12, 0.16)
+            });
+            y -= lineHeight;
+          }
+          y -= para.isHeading ? 6 : 4;
         }
-        const page = pdfDoc.addPage([595, 842]);
-        page.drawText(`Formatly Output: ${item.name}`, {
-          x: 50,
-          y: 760,
-          size: 16,
-          font,
-          color: rgb(0.1, 0.1, 0.15)
-        });
       }
+
+      outBlob = new Blob([await pdfDoc.save()], { type: 'application/pdf' });
+      outName = `${baseName}.pdf`;
+    }
+
+    // 3. POWERPOINT (PPTX) TO PDF — REAL SLIDE-BY-SLIDE RENDERING
+    else if (tool.id === 'pptx-to-pdf' && window.PDFLib) {
+      const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
+      const pdfDoc = await PDFDocument.create();
+      const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+      const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+      const slideW = 841.89; // Landscape A4
+      const slideH = 595.28;
+      const margin = 52;
+
+      for (const item of state.stagedFiles) {
+        const slides = await extractPptxSlides(item.file);
+        for (const slide of slides) {
+          const page = pdfDoc.addPage([slideW, slideH]);
+
+          // Top slide header bar
+          page.drawRectangle({ x: 0, y: slideH - 78, width: slideW, height: 78, color: rgb(0.96, 0.25, 0.37) });
+          const titleLines = wrapLines(slide.title, boldFont, 18, slideW - margin * 2);
+          page.drawText(titleLines[0] || `Slide ${slide.number}`, {
+            x: margin,
+            y: slideH - 48,
+            size: 18,
+            font: boldFont,
+            color: rgb(1, 1, 1)
+          });
+
+          // Slide number badge
+          page.drawText(`Slide ${slide.number}`, {
+            x: slideW - 95,
+            y: 26,
+            size: 10,
+            font: boldFont,
+            color: rgb(0.55, 0.58, 0.65)
+          });
+
+          // Slide body bullets
+          let y = slideH - 115;
+          for (const bullet of slide.bullets) {
+            const wrapped = wrapLines(`• ${bullet}`, regularFont, 13, slideW - margin * 2);
+            for (const line of wrapped) {
+              if (y < 55) break;
+              page.drawText(line, {
+                x: margin,
+                y,
+                size: 13,
+                font: regularFont,
+                color: rgb(0.15, 0.17, 0.22)
+              });
+              y -= 20;
+            }
+            y -= 6;
+          }
+        }
+      }
+
+      outBlob = new Blob([await pdfDoc.save()], { type: 'application/pdf' });
+      outName = `${baseName}.pdf`;
+    }
+
+    // 4. PDF TO WORD (DOCX) — REAL TEXT EXTRACTION INTO VALID .DOCX
+    else if (tool.id === 'pdf-to-docx') {
+      const pages = await extractPdfPagesText(state.stagedFiles[0].file, state.stagedFiles[0].password);
+      outBlob = await buildRealDocxBlob(pages);
+      outName = `${baseName}.docx`;
+    }
+
+    // 5. PDF TO POWERPOINT (PPTX) — REAL PAGE-TO-SLIDE EXTRACTION INTO VALID .PPTX
+    else if (tool.id === 'pdf-to-pptx') {
+      const pages = await extractPdfPagesText(state.stagedFiles[0].file, state.stagedFiles[0].password);
+      outBlob = await buildRealPptxBlob(pages);
+      outName = `${baseName}.pptx`;
+    }
+
+    // 6. MERGE PDF & IMAGES TO PDF
+    else if ((tool.id === 'merge-pdf' || tool.id === 'images-to-pdf') && window.PDFLib) {
+      const { PDFDocument } = window.PDFLib;
+      const pdfDoc = await PDFDocument.create();
+
+      for (const item of state.stagedFiles) {
+        if (item.detectedType === 'pdf') {
+          const src = await PDFDocument.load(await item.file.arrayBuffer(), { ignoreEncryption: true });
+          const copied = await pdfDoc.copyPages(src, src.getPageIndices());
+          copied.forEach((p) => pdfDoc.addPage(p));
+        } else if (['png', 'jpg'].includes(item.detectedType)) {
+          const imgBytes = await item.file.arrayBuffer();
+          const embedded =
+            item.detectedType === 'png'
+              ? await pdfDoc.embedPng(imgBytes)
+              : await pdfDoc.embedJpg(imgBytes);
+          const page = pdfDoc.addPage([embedded.width, embedded.height]);
+          page.drawImage(embedded, { x: 0, y: 0, width: embedded.width, height: embedded.height });
+        }
+      }
+
       outBlob = new Blob([await pdfDoc.save()], { type: 'application/pdf' });
       outName = tool.id === 'merge-pdf' ? `Merged_${state.stagedFiles.length}_Files.pdf` : `${baseName}.pdf`;
-    } else if (tool.id === 'csv-to-json') {
+    }
+
+    // 7. CSV TO JSON
+    else if (tool.id === 'csv-to-json') {
       const text = await state.stagedFiles[0].file.text();
       const lines = text.split(/\r?\n/).filter(Boolean);
       const headers = (lines[0] || 'col1,col2').split(',').map((h) => h.trim());
@@ -456,11 +848,6 @@ async function runConversion() {
       });
       outBlob = new Blob([JSON.stringify(rows, null, 2)], { type: 'application/json' });
       outName = `${baseName}.json`;
-    } else {
-      outBlob = new Blob([`Formatly Export: ${state.stagedFiles.map((f) => f.name).join(', ')}`], {
-        type: 'application/octet-stream'
-      });
-      outName = `${baseName}.${tool.toExt}`;
     }
 
     state.result = {
@@ -471,7 +858,8 @@ async function runConversion() {
       durationMs: Math.round(performance.now() - start)
     };
   } catch (e) {
-    showToast('error', 'Conversion recovered safely from corrupted input.');
+    console.error(e);
+    showToast('error', `Conversion failed: ${e.message || 'Check file integrity or password.'}`);
   }
 
   state.isConverting = false;
@@ -632,7 +1020,7 @@ function renderWorkspace() {
           <div class="max-w-lg mx-auto">
             <button onclick="runConversion()"
               class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-orange-500 text-white font-extrabold text-sm shadow-lg shadow-rose-500/25 active:scale-[0.98] transition">
-              ${state.isConverting ? 'Converting...' : `Convert ${state.stagedFiles.length} File${state.stagedFiles.length > 1 ? 's' : ''}`}
+              ${state.isConverting ? 'Extracting & Converting...' : `Convert ${state.stagedFiles.length} File${state.stagedFiles.length > 1 ? 's' : ''}`}
             </button>
           </div>
         </div>

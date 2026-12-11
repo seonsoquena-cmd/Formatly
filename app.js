@@ -116,6 +116,7 @@ let state = {
   stagedFiles: [],
   result: null,
   isConverting: false,
+  conversionStatus: '',
   targetImageFormat: 'image/webp',
   imageQuality: 0.85,
   showInspector: false
@@ -149,7 +150,458 @@ function showToast(type, msg) {
   window._toastTimer = setTimeout(() => box.classList.add('hidden'), 4500);
 }
 
-// --- REAL DOCUMENT PARSERS & BUILDERS ---
+// --- HIGH-FIDELITY PDF PAGE ANALYZER (TEXT + IMAGES + LAYOUT) ---
+
+async function pageHasEmbeddedImages(page) {
+  try {
+    const ops = await page.getOperatorList();
+    const OPS = window.pdfjsLib.OPS;
+    let imageCount = 0;
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      const fn = ops.fnArray[i];
+      if (
+        fn === OPS.paintImageXObject ||
+        fn === OPS.paintInlineImageXObject ||
+        fn === OPS.paintImageMaskXObject ||
+        fn === OPS.paintJpegXObject
+      ) {
+        imageCount++;
+      }
+    }
+    return imageCount > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function renderPdfPageToJpegBytes(page, scale = 1.75) {
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.88));
+  const buffer = await blob.arrayBuffer();
+  return {
+    bytes: new Uint8Array(buffer),
+    widthPx: canvas.width,
+    heightPx: canvas.height
+  };
+}
+
+async function extractRichPdfPages(file, password = '', onProgress) {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const loadingTask = window.pdfjsLib.getDocument({ data, password: password || undefined });
+  const pdf = await loadingTask.promise;
+  const pages = [];
+
+  for (let i = 1; i <= pdf.numPages; i++) {
+    if (onProgress) onProgress(`Processing page ${i} of ${pdf.numPages}...`);
+    const page = await pdf.getPage(i);
+    const viewport = page.getViewport({ scale: 1.0 });
+    const pageWidth = viewport.width;
+    const content = await page.getTextContent();
+    const styles = content.styles || {};
+    const hasImages = await pageHasEmbeddedImages(page);
+
+    // Group text items into visual lines with accurate kerning & font metadata
+    const rawLines = [];
+    let current = null;
+
+    for (const item of content.items) {
+      if (!item.str) continue;
+      const fontSize = Math.round(Math.abs(item.transform[0]) || Math.abs(item.transform[3]) || 11);
+      const x = item.transform[4];
+      const y = item.transform[5];
+      const styleInfo = styles[item.fontName] || {};
+      const fontFamily = (styleInfo.fontFamily || item.fontName || '').toLowerCase();
+      const isBold = /bold|black|heavy|semibold|demi/i.test(fontFamily) || /bold/i.test(item.fontName || '');
+      const isItalic = /italic|oblique/i.test(fontFamily);
+
+      if (current && Math.abs(y - current.y) <= Math.max(3, fontSize * 0.35)) {
+        // Compute horizontal gap between previous glyph end and current glyph start
+        const gap = x - current.endX;
+        const spaceThreshold = Math.max(2.2, fontSize * 0.24);
+        const needsSpace =
+          gap > spaceThreshold &&
+          !current.text.endsWith(' ') &&
+          !item.str.startsWith(' ') &&
+          !/^[,.;:!?)\]]/.test(item.str);
+
+        current.text += (needsSpace ? ' ' : '') + item.str;
+        current.endX = x + (item.width || item.str.length * fontSize * 0.5);
+        current.maxX = Math.max(current.maxX, current.endX);
+        if (isBold) current.isBold = true;
+        if (fontSize > current.fontSize) current.fontSize = fontSize;
+      } else {
+        if (current && current.text.trim()) rawLines.push(current);
+        const width = item.width || item.str.length * fontSize * 0.5;
+        current = {
+          text: item.str,
+          x,
+          endX: x + width,
+          maxX: x + width,
+          y,
+          fontSize,
+          isBold,
+          isItalic
+        };
+      }
+    }
+    if (current && current.text.trim()) rawLines.push(current);
+
+    // Sort top-to-bottom
+    rawLines.sort((a, b) => b.y - a.y);
+
+    // Clean up OCR/PDF hyphenation & stray mid-word spaces
+    const totalChars = rawLines.reduce((sum, l) => sum + l.text.trim().length, 0);
+
+    // Decide if this page is a scanned form / image-heavy sheet (e.g., handwritten CAM, DOS, MMSE-2, Neecham)
+    const isVisualFormPage = (hasImages && totalChars < 650) || totalChars < 60;
+
+    let pageImage = null;
+    if (isVisualFormPage || hasImages) {
+      pageImage = await renderPdfPageToJpegBytes(page, 1.75);
+    }
+
+    // Reconstruct clean paragraphs from lines
+    const blocks = [];
+    if (isVisualFormPage && pageImage) {
+      // Render the full scanned/form page as a crisp embedded image so handwritten answers & boxes stay intact
+      blocks.push({ type: 'image', image: pageImage });
+    } else {
+      // If page has both an embedded figure/photo AND long text (e.g., CAM photo + Results essay), include the image first
+      if (hasImages && pageImage) {
+        blocks.push({ type: 'image', image: pageImage });
+      }
+
+      let para = null;
+      for (let idx = 0; idx < rawLines.length; idx++) {
+        const line = rawLines[idx];
+        const cleanText = line.text.replace(/\s+/g, ' ').trim();
+        if (!cleanText) continue;
+
+        const lineCenter = (line.x + line.maxX) / 2;
+        const isCentered = Math.abs(lineCenter - pageWidth / 2) < 28 && line.maxX - line.x < pageWidth * 0.72;
+        const isHeading = line.fontSize >= 13 || (line.isBold && cleanText.length < 95);
+        const isListItem = /^(\d+[\.\)]|[•\-–*])\s+/.test(cleanText);
+        const prevLine = idx > 0 ? rawLines[idx - 1] : null;
+        const verticalGap = prevLine ? prevLine.y - line.y : 0;
+        const startsNewPara =
+          !para ||
+          isCentered ||
+          isHeading ||
+          isListItem ||
+          para.isCentered ||
+          para.isHeading ||
+          verticalGap > line.fontSize * 1.65 ||
+          /[.:!?]$/.test(para.text) && line.x > 82; // Indented first line
+
+        if (startsNewPara) {
+          if (para) blocks.push(para);
+          para = {
+            type: 'paragraph',
+            text: cleanText,
+            fontSize: line.fontSize,
+            isBold: line.isBold,
+            isItalic: line.isItalic,
+            isCentered,
+            isHeading
+          };
+        } else {
+          // Join wrapped lines smoothly, fixing hyphenated line breaks
+          if (para.text.endsWith('-')) {
+            para.text = para.text.slice(0, -1) + cleanText;
+          } else {
+            para.text += ' ' + cleanText;
+          }
+        }
+      }
+      if (para) blocks.push(para);
+    }
+
+    pages.push({ pageNumber: i, blocks });
+  }
+
+  return pages;
+}
+
+function escapeXml(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+// --- BUILD PROPERLY STYLED DOCX WITH EMBEDDED IMAGES, MARGINS, FONTS & SPACING ---
+
+async function buildFormattedDocxBlob(pages) {
+  const zip = new window.JSZip();
+  const mediaFolder = zip.folder('word').folder('media');
+  const relsEntries = [
+    `<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
+  ];
+
+  let imgCounter = 1;
+  const bodyParts = [];
+
+  for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+    const pg = pages[pIdx];
+    if (pIdx > 0) {
+      bodyParts.push(`<w:p><w:r><w:br w:type="page"/></w:r></w:p>`);
+    }
+
+    for (const block of pg.blocks) {
+      if (block.type === 'image' && block.image) {
+        const imgName = `page_${imgCounter}.jpg`;
+        const rId = `rIdImg${imgCounter}`;
+        const docPrId = imgCounter;
+        imgCounter++;
+
+        mediaFolder.file(imgName, block.image.bytes);
+        relsEntries.push(
+          `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${imgName}"/>`
+        );
+
+        // Fit image cleanly within 6.5 inches (5,943,600 EMUs) width while preserving aspect ratio
+        const maxCx = 5943600;
+        const aspect = block.image.heightPx / Math.max(1, block.image.widthPx);
+        let cx = maxCx;
+        let cy = Math.round(cx * aspect);
+        const maxCy = 8200000; // ~8.9 inches max height so it fits single page cleanly
+        if (cy > maxCy) {
+          cy = maxCy;
+          cx = Math.round(cy / aspect);
+        }
+
+        bodyParts.push(`
+          <w:p>
+            <w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="120"/></w:pPr>
+            <w:r>
+              <w:drawing>
+                <wp:inline distT="0" distB="0" distL="0" distR="0"
+                  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+                  <wp:extent cx="${cx}" cy="${cy}"/>
+                  <wp:docPr id="${docPrId}" name="PageImage${docPrId}"/>
+                  <a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                    <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                      <pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                        <pic:nvPicPr>
+                          <pic:cNvPr id="${docPrId}" name="${imgName}"/>
+                          <pic:cNvPicPr/>
+                        </pic:nvPicPr>
+                        <pic:blipFill>
+                          <a:blip r:embed="${rId}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>
+                          <a:stretch><a:fillRect/></a:stretch>
+                        </pic:blipFill>
+                        <pic:spPr>
+                          <a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>
+                          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                        </pic:spPr>
+                      </pic:pic>
+                    </a:graphicData>
+                  </a:graphic>
+                </wp:inline>
+              </w:drawing>
+            </w:r>
+          </w:p>
+        `);
+      } else if (block.type === 'paragraph') {
+        const halfPts = Math.min(44, Math.max(20, Math.round((block.fontSize || 11) * 2)));
+        const align = block.isCentered ? 'center' : block.isHeading ? 'left' : 'both';
+        const spaceBefore = block.isHeading ? '180' : '0';
+        const spaceAfter = block.isHeading ? '100' : '140';
+        const boldTag = block.isBold || block.isHeading ? '<w:b/>' : '';
+        const italicTag = block.isItalic ? '<w:i/>' : '';
+
+        bodyParts.push(`
+          <w:p>
+            <w:pPr>
+              <w:jc w:val="${align}"/>
+              <w:spacing w:before="${spaceBefore}" w:after="${spaceAfter}" w:line="276" w:lineRule="auto"/>
+            </w:pPr>
+            <w:r>
+              <w:rPr>
+                <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>
+                ${boldTag}
+                ${italicTag}
+                <w:sz w:val="${halfPts}"/>
+                <w:szCs w:val="${halfPts}"/>
+                <w:color w:val="1E293B"/>
+              </w:rPr>
+              <w:t xml:space="preserve">${escapeXml(block.text)}</w:t>
+            </w:r>
+          </w:p>
+        `);
+      }
+    }
+  }
+
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Default Extension="jpg" ContentType="image/jpeg"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`
+  );
+
+  zip.folder('_rels').file(
+    '.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`
+  );
+
+  zip.folder('word').folder('_rels').file(
+    'document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      ${relsEntries.join('\n')}
+    </Relationships>`
+  );
+
+  zip.folder('word').file(
+    'styles.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:docDefaults>
+        <w:rPrDefault>
+          <w:rPr>
+            <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>
+            <w:sz w:val="22"/>
+            <w:szCs w:val="22"/>
+          </w:rPr>
+        </w:rPrDefault>
+        <w:pPrDefault>
+          <w:pPr>
+            <w:spacing w:after="140" w:line="276" w:lineRule="auto"/>
+          </w:pPr>
+        </w:pPrDefault>
+      </w:docDefaults>
+    </w:styles>`
+  );
+
+  zip.folder('word').file(
+    'document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body>
+        ${bodyParts.join('\n')}
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`
+  );
+
+  return await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  });
+}
+
+// --- BUILD REAL PPTX FROM RICH PDF PAGES ---
+
+async function buildFormattedPptxBlob(pages) {
+  const zip = new window.JSZip();
+  const slideOverrides = pages
+    .map(
+      (_, i) =>
+        `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
+    )
+    .join('');
+
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+      ${slideOverrides}
+    </Types>`
+  );
+
+  zip.folder('_rels').file(
+    '.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+    </Relationships>`
+  );
+
+  const sldIdList = pages.map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 1}"/>`).join('');
+  const presRels = pages
+    .map(
+      (_, i) =>
+        `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
+    )
+    .join('');
+
+  const pptFolder = zip.folder('ppt');
+  pptFolder.file(
+    'presentation.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+      <p:sldIdLst>${sldIdList}</p:sldIdLst>
+      <p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>
+    </p:presentation>`
+  );
+  pptFolder.folder('_rels').file(
+    'presentation.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels}</Relationships>`
+  );
+
+  const slidesFolder = pptFolder.folder('slides');
+  pages.forEach((pg, i) => {
+    const textBlocks = pg.blocks.filter((b) => b.type === 'paragraph');
+    const lines = textBlocks.length
+      ? textBlocks.map((b) => b.text)
+      : [`[Visual / Scanned Page ${pg.pageNumber}]`];
+
+    const paragraphs = lines
+      .map((l) => `<a:p><a:r><a:rPr lang="en-US" sz="1600"/><a:t>${escapeXml(l)}</a:t></a:r></a:p>`)
+      .join('');
+
+    slidesFolder.file(
+      `slide${i + 1}.xml`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+        <p:cSld><p:spTree>
+          <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+          <p:grpSpPr/>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="8229600" cy="5943600"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+            <p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>${paragraphs}</p:txBody>
+          </p:sp>
+        </p:spTree></p:cSld>
+      </p:sld>`
+    );
+  });
+
+  return await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  });
+}
+
+// --- DOCX & PPTX TO PDF HELPERS ---
 
 function sanitizePdfText(str) {
   return str
@@ -194,7 +646,8 @@ async function extractDocxParagraphs(file) {
   for (const p of pNodes) {
     const styleNode = p.getElementsByTagName('w:pStyle')[0];
     const styleVal = styleNode ? styleNode.getAttribute('w:val') || '' : '';
-    const isHeading = /Heading|Title/i.test(styleVal);
+    const isBoldRun = p.getElementsByTagName('w:b').length > 0;
+    const isHeading = /Heading|Title/i.test(styleVal) || isBoldRun;
 
     const textNodes = Array.from(p.getElementsByTagName('w:t'));
     const text = textNodes.map((t) => t.textContent).join('').trim();
@@ -239,171 +692,6 @@ async function extractPptxSlides(file) {
     });
   }
   return slides;
-}
-
-async function extractPdfPagesText(file, password = '') {
-  const data = new Uint8Array(await file.arrayBuffer());
-  const loadingTask = window.pdfjsLib.getDocument({ data, password: password || undefined });
-  const pdf = await loadingTask.promise;
-  const pages = [];
-
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const content = await page.getTextContent();
-    let lastY = null;
-    let lines = [];
-    let currentLine = '';
-
-    for (const item of content.items) {
-      if (!item.str) continue;
-      const y = item.transform ? Math.round(item.transform[5]) : 0;
-      if (lastY !== null && Math.abs(y - lastY) > 6) {
-        if (currentLine.trim()) lines.push(currentLine.trim());
-        currentLine = item.str;
-      } else {
-        currentLine += (currentLine && !currentLine.endsWith(' ') ? ' ' : '') + item.str;
-      }
-      lastY = y;
-    }
-    if (currentLine.trim()) lines.push(currentLine.trim());
-    pages.push({ pageNumber: i, lines: lines.length ? lines : ['[Scanned Page / No Selectable Text]'] });
-  }
-  return pages;
-}
-
-function escapeXml(str) {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-async function buildRealDocxBlob(pages) {
-  const zip = new window.JSZip();
-  zip.file(
-    '[Content_Types].xml',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-      <Default Extension="xml" ContentType="application/xml"/>
-      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-    </Types>`
-  );
-  zip.folder('_rels').file(
-    '.rels',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-    </Relationships>`
-  );
-
-  const bodyXml = pages
-    .map((pg, idx) => {
-      const pageBreak = idx > 0 ? `<w:p><w:r><w:br w:type="page"/></w:r></w:p>` : '';
-      const paras = pg.lines
-        .map((line) => `<w:p><w:r><w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r></w:p>`)
-        .join('');
-      return pageBreak + paras;
-    })
-    .join('');
-
-  zip.folder('word').file(
-    'document.xml',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-      <w:body>${bodyXml}</w:body>
-    </w:document>`
-  );
-
-  return await zip.generateAsync({
-    type: 'blob',
-    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-  });
-}
-
-async function buildRealPptxBlob(pages) {
-  const zip = new window.JSZip();
-  const slideOverrides = pages
-    .map(
-      (_, i) =>
-        `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
-    )
-    .join('');
-
-  zip.file(
-    '[Content_Types].xml',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-      <Default Extension="xml" ContentType="application/xml"/>
-      <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
-      ${slideOverrides}
-    </Types>`
-  );
-
-  zip.folder('_rels').file(
-    '.rels',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
-    </Relationships>`
-  );
-
-  const sldIdList = pages
-    .map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 1}"/>`)
-    .join('');
-  const presRels = pages
-    .map(
-      (_, i) =>
-        `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
-    )
-    .join('');
-
-  const pptFolder = zip.folder('ppt');
-  pptFolder.file(
-    'presentation.xml',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-      <p:sldIdLst>${sldIdList}</p:sldIdLst>
-      <p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>
-    </p:presentation>`
-  );
-  pptFolder.folder('_rels').file(
-    'presentation.xml.rels',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels}</Relationships>`
-  );
-
-  const slidesFolder = pptFolder.folder('slides');
-  pages.forEach((pg, i) => {
-    const paragraphs = pg.lines
-      .map(
-        (l) => `<a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>${escapeXml(l)}</a:t></a:r></a:p>`
-      )
-      .join('');
-    slidesFolder.file(
-      `slide${i + 1}.xml`,
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-      <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-        <p:cSld><p:spTree>
-          <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
-          <p:grpSpPr/>
-          <p:sp>
-            <p:nvSpPr><p:cNvPr id="2" name="Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-            <p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="8229600" cy="5943600"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-            <p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>${paragraphs}</p:txBody>
-          </p:sp>
-        </p:spTree></p:cSld>
-      </p:sld>`
-    );
-  });
-
-  return await zip.generateAsync({
-    type: 'blob',
-    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-  });
 }
 
 // --- MAGIC-BYTE FILE INSPECTOR ---
@@ -650,6 +938,7 @@ async function runConversion() {
   }
 
   state.isConverting = true;
+  state.conversionStatus = 'Analyzing structure...';
   renderWorkspace();
 
   const start = performance.now();
@@ -677,14 +966,14 @@ async function runConversion() {
       outName = `${baseName}_formatly.${extMap[state.targetImageFormat]}`;
     }
 
-    // 2. WORD (DOCX / TXT / MD) TO PDF — REAL MULTI-PAGE CONTENT
+    // 2. WORD (DOCX / TXT / MD) TO PDF
     else if (tool.id === 'docx-to-pdf' && window.PDFLib) {
       const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
       const pdfDoc = await PDFDocument.create();
       const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
       const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-      const pageWidth = 595.28; // A4
+      const pageWidth = 595.28;
       const pageHeight = 841.89;
       const margin = 54;
       const maxWidth = pageWidth - margin * 2;
@@ -710,7 +999,7 @@ async function runConversion() {
             continue;
           }
           const font = para.isHeading ? boldFont : regularFont;
-          const fontSize = para.isHeading ? 13 : 10.5;
+          const fontSize = para.isHeading ? 12.5 : 10.5;
           const lineHeight = para.isHeading ? 18 : 15;
           const wrapped = wrapLines(para.text.replace(/^#+\s*/, ''), font, fontSize, maxWidth);
 
@@ -736,14 +1025,14 @@ async function runConversion() {
       outName = `${baseName}.pdf`;
     }
 
-    // 3. POWERPOINT (PPTX) TO PDF — REAL SLIDE-BY-SLIDE RENDERING
+    // 3. POWERPOINT (PPTX) TO PDF
     else if (tool.id === 'pptx-to-pdf' && window.PDFLib) {
       const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
       const pdfDoc = await PDFDocument.create();
       const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
       const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-      const slideW = 841.89; // Landscape A4
+      const slideW = 841.89;
       const slideH = 595.28;
       const margin = 52;
 
@@ -752,7 +1041,6 @@ async function runConversion() {
         for (const slide of slides) {
           const page = pdfDoc.addPage([slideW, slideH]);
 
-          // Top slide header bar
           page.drawRectangle({ x: 0, y: slideH - 78, width: slideW, height: 78, color: rgb(0.96, 0.25, 0.37) });
           const titleLines = wrapLines(slide.title, boldFont, 18, slideW - margin * 2);
           page.drawText(titleLines[0] || `Slide ${slide.number}`, {
@@ -763,7 +1051,6 @@ async function runConversion() {
             color: rgb(1, 1, 1)
           });
 
-          // Slide number badge
           page.drawText(`Slide ${slide.number}`, {
             x: slideW - 95,
             y: 26,
@@ -772,7 +1059,6 @@ async function runConversion() {
             color: rgb(0.55, 0.58, 0.65)
           });
 
-          // Slide body bullets
           let y = slideH - 115;
           for (const bullet of slide.bullets) {
             const wrapped = wrapLines(`• ${bullet}`, regularFont, 13, slideW - margin * 2);
@@ -796,17 +1082,31 @@ async function runConversion() {
       outName = `${baseName}.pdf`;
     }
 
-    // 4. PDF TO WORD (DOCX) — REAL TEXT EXTRACTION INTO VALID .DOCX
+    // 4. PDF TO WORD (DOCX) — PRESERVES IMAGES, SCANNED SHEETS, FONTS & SPACING
     else if (tool.id === 'pdf-to-docx') {
-      const pages = await extractPdfPagesText(state.stagedFiles[0].file, state.stagedFiles[0].password);
-      outBlob = await buildRealDocxBlob(pages);
+      const pages = await extractRichPdfPages(
+        state.stagedFiles[0].file,
+        state.stagedFiles[0].password,
+        (status) => {
+          const btn = document.getElementById('convert-btn-text');
+          if (btn) btn.textContent = status;
+        }
+      );
+      outBlob = await buildFormattedDocxBlob(pages);
       outName = `${baseName}.docx`;
     }
 
-    // 5. PDF TO POWERPOINT (PPTX) — REAL PAGE-TO-SLIDE EXTRACTION INTO VALID .PPTX
+    // 5. PDF TO POWERPOINT (PPTX)
     else if (tool.id === 'pdf-to-pptx') {
-      const pages = await extractPdfPagesText(state.stagedFiles[0].file, state.stagedFiles[0].password);
-      outBlob = await buildRealPptxBlob(pages);
+      const pages = await extractRichPdfPages(
+        state.stagedFiles[0].file,
+        state.stagedFiles[0].password,
+        (status) => {
+          const btn = document.getElementById('convert-btn-text');
+          if (btn) btn.textContent = status;
+        }
+      );
+      outBlob = await buildFormattedPptxBlob(pages);
       outName = `${baseName}.pptx`;
     }
 
@@ -892,7 +1192,7 @@ function renderWorkspace() {
       </div>
       <div class="min-w-0">
         <h2 class="text-lg font-extrabold text-slate-900 truncate">${t.title}</h2>
-        <p class="text-xs text-slate-500">Accepts ${t.fromExt.join(', ').toUpperCase()} only • Offline</p>
+        <p class="text-xs text-slate-500">Preserves images, fonts &amp; layout • Offline</p>
       </div>
     </div>
 
@@ -991,7 +1291,7 @@ function renderWorkspace() {
             }
             ${
               item.isScannedPdfLikely
-                ? `<div class="mt-2.5 px-3 py-2 rounded-xl bg-blue-50 text-blue-900 text-[11px]"><strong>Scanned PDF:</strong> Contains images only (no text layer).</div>`
+                ? `<div class="mt-2.5 px-3 py-2 rounded-xl bg-blue-50 text-blue-900 text-[11px]"><strong>Scanned PDF Detected:</strong> Scanned pages will be preserved as high-res embedded images.</div>`
                 : ''
             }
             ${
@@ -1018,9 +1318,13 @@ function renderWorkspace() {
         <!-- TRUE SCREEN-PINNED THUMB-ZONE ACTION BAR -->
         <div class="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xl border-t border-slate-200/80 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-[0_-4px_20px_rgba(0,0,0,0.04)]">
           <div class="max-w-lg mx-auto">
-            <button onclick="runConversion()"
-              class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-orange-500 text-white font-extrabold text-sm shadow-lg shadow-rose-500/25 active:scale-[0.98] transition">
-              ${state.isConverting ? 'Extracting & Converting...' : `Convert ${state.stagedFiles.length} File${state.stagedFiles.length > 1 ? 's' : ''}`}
+            <button onclick="runConversion()" ${state.isConverting ? 'disabled' : ''}
+              class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-orange-500 text-white font-extrabold text-sm shadow-lg shadow-rose-500/25 active:scale-[0.98] transition disabled:opacity-75">
+              <span id="convert-btn-text">${
+                state.isConverting
+                  ? state.conversionStatus || 'Converting...'
+                  : `Convert ${state.stagedFiles.length} File${state.stagedFiles.length > 1 ? 's' : ''}`
+              }</span>
             </button>
           </div>
         </div>

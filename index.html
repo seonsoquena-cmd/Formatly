@@ -14,6 +14,8 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+  <script src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <style>
     * {
       -webkit-tap-highlight-color: transparent;
@@ -77,7 +79,7 @@
   <!-- MAIN MOBILE SHELL -->
   <main class="flex-1 w-full max-w-lg mx-auto px-4 pt-3.5 pb-28">
 
-    <!-- HOME VIEW: NATIVE MOBILE DASHBOARD (NO SEARCH BAR) -->
+    <!-- HOME VIEW: NATIVE MOBILE DASHBOARD -->
     <div id="home-view" class="animate-fadeOnly">
 
       <!-- Edge-to-Edge Horizontal Filter Chips -->
@@ -121,7 +123,7 @@
       </div>
     </div>
 
-    <!-- ACTIVE TOOL WORKSPACE VIEW (No transform on wrapper so bottom bar stays fixed to screen) -->
+    <!-- ACTIVE TOOL WORKSPACE VIEW -->
     <div id="workspace-view" class="hidden animate-fadeOnly"></div>
 
     <!-- DEVELOPER CREDIT FOOTER -->

@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#f43f5e" />
+  <title>OmniConvert PWA — Offline File Studio</title>
+  <link rel="manifest" href="./manifest.json" />
+  <!-- Tailwind CSS, Lucide Icons & pdf-lib via CDN (Cached by sw.js for offline use) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+  <style>
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-fadeIn { animation: fadeIn 0.25s ease-out forwards; }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900 font-sans selection:bg-rose-500 selection:text-white relative overflow-x-hidden">
+
+  <!-- FULL-VIEWPORT DRAG OVERLAY -->
+  <div id="drag-overlay" class="hidden fixed inset-0 z-50 bg-rose-600/90 backdrop-blur-md flex flex-col items-center justify-center p-6">
+    <div class="w-full max-w-xl border-4 border-dashed border-white/80 rounded-3xl p-12 text-center text-white shadow-2xl">
+      <div class="w-20 h-20 rounded-2xl bg-white/20 mx-auto flex items-center justify-center mb-6 animate-bounce">
+        <i data-lucide="upload-cloud" class="w-10 h-10 text-white"></i>
+      </div>
+      <h2 class="text-3xl font-extrabold tracking-tight mb-2">Drop Your Files Anywhere</h2>
+      <p class="text-rose-100 text-lg">Magic-byte auto-detection will inspect headers & route your files instantly.</p>
+    </div>
+  </div>
+
+  <!-- TOP NAVIGATION -->
+  <header class="sticky top-0 z-30 bg-white/85 backdrop-blur-lg border-b border-slate-200/80">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <button onclick="resetToHome()" class="flex items-center gap-2.5 group focus:outline-none">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-rose-500 to-orange-500 flex items-center justify-center text-white shadow-lg shadow-rose-500/25 group-hover:scale-105 active:scale-95 transition-transform">
+          <i data-lucide="sparkles" class="w-5 h-5"></i>
+        </div>
+        <div class="text-left">
+          <div class="flex items-center gap-1.5">
+            <span class="font-extrabold text-lg tracking-tight text-slate-900">OmniConvert</span>
+            <span class="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">PWA</span>
+          </div>
+          <p class="text-[11px] text-slate-500 hidden sm:block">Zero-Upload Offline & LAN Studio</p>
+        </div>
+      </button>
+
+      <!-- Engine Mode Switcher -->
+      <div class="flex items-center gap-2">
+        <div class="bg-slate-100 p-1 rounded-xl flex items-center border border-slate-200/80">
+          <button id="btn-offline" onclick="setEngineMode('offline-wasm')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white text-emerald-700 shadow-sm transition-all">
+            <i data-lucide="wifi-off" class="w-3.5 h-3.5 text-emerald-600"></i>
+            <span>Offline Mode</span>
+          </button>
+          <button id="btn-lan" onclick="setEngineMode('pc-lan-server')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:text-slate-900 transition-all">
+            <i data-lucide="server" class="w-3.5 h-3.5 text-blue-600"></i>
+            <span class="hidden sm:inline">PC Server</span>
+            <span class="sm:hidden">PC</span>
+          </button>
+        </div>
+        <button onclick="toggleNetworkDrawer()" class="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 active:scale-95 transition">
+          <i data-lucide="sliders" class="w-4 h-4"></i>
+        </button>
+      </div>
+    </div>
+
+    <!-- Collapsible PC IP Drawer -->
+    <div id="network-drawer" class="hidden bg-slate-900 text-slate-200 border-t border-slate-800 px-4 py-3 text-xs">
+      <div class="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+        <span><strong>Hybrid Router:</strong> Lightweight tools stay 100% on your phone. Heavy DOCX/PPTX layouts route to your PC over local Wi-Fi.</span>
+        <div class="flex items-center gap-2">
+          <label class="text-slate-400">PC LAN IP:</label>
+          <input id="pc-ip-input" type="text" value="192.168.1.50:8000" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-white font-mono text-xs w-40" />
+          <button onclick="savePcIp()" class="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold">Save</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- FLOATING TOAST -->
+  <div id="toast-box" class="hidden fixed bottom-5 right-5 z-50 max-w-md animate-fadeIn"></div>
+
+  <!-- MAIN CONTAINER -->
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-8">
+    <!-- HOME VIEW: TOOL GRID -->
+    <div id="home-view">
+      <div class="text-center max-w-2xl mx-auto mb-8">
+        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold mb-4">
+          <i data-lucide="shield-check" class="w-4 h-4"></i>
+          <span id="pwa-status-text">Offline Ready • Magic-Byte Protected • Zero Cloud Limits</span>
+        </div>
+        <h1 class="text-3xl sm:text-5xl font-extrabold tracking-tight text-slate-900 mb-3">
+          Every file tool you need,
+          <span class="bg-gradient-to-r from-rose-600 via-orange-500 to-amber-500 bg-clip-text text-transparent">right on your device.</span>
+        </h1>
+        <p class="text-slate-600 text-base sm:text-lg">
+          Convert PDFs, Word docs, PowerPoint decks, and images offline in your browser—or connect to your PC over Wi-Fi.
+        </p>
+      </div>
+
+      <!-- Category Filters + Search -->
+      <div class="flex flex-col sm:flex-row items-center justify-between gap-4 mb-6">
+        <div id="category-tabs" class="flex items-center gap-1.5 overflow-x-auto pb-1 w-full sm:w-auto"></div>
+        <div class="relative w-full sm:w-64">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+          <input id="search-input" oninput="renderToolGrid()" type="text" placeholder="Search PDF, DOCX, WebP..." class="w-full pl-9 pr-4 py-2 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-rose-400" />
+        </div>
+      </div>
+
+      <!-- Tool Grid -->
+      <div id="tool-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-10"></div>
+
+      <!-- Edge-Case Guardrail Tester -->
+      <div class="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <div class="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-600 mb-1">
+            <i data-lucide="shield-check" class="w-4 h-4"></i>
+            <span>Built-In Edge-Case & Error Guardrails</span>
+          </div>
+          <p class="text-sm text-slate-600">Test how the PWA intercepts real-world corrupt or tricky files before they crash:</p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button onclick="simulateBlindspot('encrypted')" class="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold active:scale-95 transition">Test Encrypted PDF</button>
+          <button onclick="simulateBlindspot('spoofed')" class="px-3 py-2 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 text-xs font-semibold active:scale-95 transition">Test Spoofed .JPG</button>
+          <button onclick="simulateBlindspot('scanned')" class="px-3 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold active:scale-95 transition">Test Scanned PDF</button>
+          <button onclick="simulateBlindspot('oversized')" class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-semibold active:scale-95 transition">Test 465MB RAM Guard</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- WORKSPACE VIEW -->
+    <div id="workspace-view" class="hidden max-w-4xl mx-auto"></div>
+  </main>
+
+  <input id="hidden-file-input" type="file" multiple class="hidden" onchange="handleFileInput(event)" />
+
+  <script src="./app.js"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(console.error);
+      });
+    }
+  </script>
+</body>
+</html>

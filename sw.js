@@ -1,4 +1,4 @@
-const CACHE_NAME = 'formatly-v5';
+const CACHE_NAME = 'formatly-v6';
 const ASSETS = [
   './',
   './index.html',

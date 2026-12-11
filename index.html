@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="author" content="Seon Juval G. Soqueña" />
   <title>Formatly</title>
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
@@ -23,26 +24,26 @@
       padding-bottom: env(safe-area-inset-bottom);
       overscroll-behavior-y: contain;
     }
-    /* Hide scrollbars on horizontal category chips */
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 
-    @keyframes slideUp {
-      from { opacity: 0; transform: translateY(14px); }
+    /* Opacity-only fade so child fixed-bottom bars never get trapped */
+    @keyframes fadeOnly {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    .animate-fadeOnly { animation: fadeOnly 0.2s ease-out forwards; }
+
+    @keyframes toastDrop {
+      from { opacity: 0; transform: translateY(-10px); }
       to { opacity: 1; transform: translateY(0); }
     }
-    .animate-slideUp { animation: slideUp 0.24s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
-
-    @keyframes popIn {
-      0% { opacity: 0; transform: scale(0.94); }
-      100% { opacity: 1; transform: scale(1); }
-    }
-    .animate-popIn { animation: popIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+    .animate-toastDrop { animation: toastDrop 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
   </style>
 </head>
-<body class="min-h-[100dvh] bg-[#F6F7F9] text-slate-900 font-sans antialiased selection:bg-rose-500 selection:text-white">
+<body class="min-h-[100dvh] bg-[#F6F7F9] text-slate-900 font-sans antialiased selection:bg-rose-500 selection:text-white flex flex-col">
 
-  <!-- FULL-SCREEN DRAG OVERLAY (Desktop / Tablet Split-Screen Support) -->
+  <!-- FULL-SCREEN DRAG OVERLAY -->
   <div id="drag-overlay" class="hidden fixed inset-0 z-50 bg-rose-600/95 backdrop-blur-md flex flex-col items-center justify-center p-6">
     <div class="w-full max-w-sm border-2 border-dashed border-white/80 rounded-3xl p-8 text-center text-white">
       <div class="w-16 h-16 rounded-2xl bg-white/20 mx-auto flex items-center justify-center mb-4 animate-bounce">
@@ -61,7 +62,6 @@
         <span class="font-extrabold text-[19px] tracking-tight text-slate-900">Formatly</span>
       </button>
 
-      <!-- Subtle Native Status Pill -->
       <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/80 text-emerald-700 text-[11px] font-semibold">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
         <span>Offline Ready</span>
@@ -69,26 +69,16 @@
     </div>
   </header>
 
-  <!-- NATIVE TOAST BANNER (Top Floating Pill) -->
-  <div id="toast-box" class="hidden fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md animate-slideUp"></div>
+  <!-- PROPERLY CENTERED FULL-WIDTH MOBILE TOAST CONTAINER -->
+  <div id="toast-box" class="hidden fixed top-16 inset-x-0 z-50 px-4 pointer-events-none">
+    <div id="toast-inner" class="max-w-lg mx-auto pointer-events-auto animate-toastDrop"></div>
+  </div>
 
   <!-- MAIN MOBILE SHELL -->
-  <main class="max-w-lg mx-auto px-4 pt-3.5 pb-28">
+  <main class="flex-1 w-full max-w-lg mx-auto px-4 pt-3.5 pb-28">
 
-    <!-- HOME VIEW: NATIVE MOBILE DASHBOARD -->
-    <div id="home-view" class="animate-popIn">
-
-      <!-- Search Input (Native iOS/Android Style) -->
-      <div class="relative mb-3">
-        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
-        <input
-          id="search-input"
-          oninput="renderToolGrid()"
-          type="search"
-          placeholder="Search PDF, Word, PPTX, Image..."
-          class="w-full h-11 pl-10 pr-4 rounded-2xl bg-white border border-slate-200/90 text-[14px] placeholder:text-slate-400 shadow-xs focus:outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-500/15 transition"
-        />
-      </div>
+    <!-- HOME VIEW: NATIVE MOBILE DASHBOARD (NO SEARCH BAR) -->
+    <div id="home-view" class="animate-fadeOnly">
 
       <!-- Edge-to-Edge Horizontal Filter Chips -->
       <div id="category-tabs" class="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-4 px-4 pb-3.5"></div>
@@ -131,10 +121,11 @@
       </div>
     </div>
 
-    <!-- ACTIVE TOOL WORKSPACE VIEW -->
-    <div id="workspace-view" class="hidden animate-slideUp"></div>
+    <!-- ACTIVE TOOL WORKSPACE VIEW (No transform on wrapper so bottom bar stays fixed to screen) -->
+    <div id="workspace-view" class="hidden animate-fadeOnly"></div>
 
-    <footer class="mt-8 pt-4 pb-2 text-center">
+    <!-- DEVELOPER CREDIT FOOTER -->
+    <footer class="mt-8 pt-2 pb-2 text-center">
       <div class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white border border-slate-200/80 shadow-2xs">
         <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
         <span class="text-[11px] font-medium text-slate-500">
@@ -144,6 +135,7 @@
     </footer>
   </main>
 
+  <!-- DYNAMICALLY FILTERED FILE INPUT -->
   <input id="hidden-file-input" type="file" multiple class="hidden" onchange="handleFileInput(event)" />
 
   <script src="./app.js"></script>

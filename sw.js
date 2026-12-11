@@ -1,4 +1,4 @@
-const CACHE_NAME = 'formatly-v4';
+const CACHE_NAME = 'formatly-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -7,7 +7,10 @@ const ASSETS = [
   './icon.svg',
   'https://cdn.tailwindcss.com',
   'https://unpkg.com/lucide@latest',
-  'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js'
+  'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js',
+  'https://unpkg.com/jszip@3.10.1/dist/jszip.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'
 ];
 
 self.addEventListener('install', (event) => {
